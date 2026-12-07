@@ -205,41 +205,10 @@ function faceOk(prev:number,m:number){ // no same face twice; opposite face only
   if(OPP[pf]===f&&f<pf)return false;
   return true;
 }
-let NODES=0, NODE_CAP=10000000, BUDGET_OUT=false;
-// Phase-1 IDA*: collect up to `cap` shortest prefixes (depth d1), then up to `cap2` at d1+1.
-function phase1(tw:number,fl:number,sl:number,cap:number,cap2:number){
-  const out:number[][]=[];
-  const h0=Math.max(T.sliceTwist[sl*2187+tw],T.sliceFlip[sl*2048+fl]);
-  const path:number[]=[];
-  let target=cap;
-  function dfs(tw:number,fl:number,sl:number,depth:number,bound:number,prev:number,minDepth:number):boolean{
-    if(NODES++>NODE_CAP){BUDGET_OUT=true;return true;}
-    const h=Math.max(T.sliceTwist[sl*2187+tw],T.sliceFlip[sl*2048+fl]);
-    if(depth+h>bound)return false;
-    if(h===0&&depth>=minDepth){out.push([...path]);return out.length>=target;}
-    for(let m=0;m<18;m++){
-      if(!faceOk(prev,m))continue;
-      path.push(m);
-      if(dfs(T.twistM[tw*18+m],T.flipM[fl*18+m],T.sliceM[sl*18+m],depth+1,bound,m,minDepth)){path.pop();return true;}
-      path.pop();
-    }
-    return false;
-  }
-  let bound=h0;
-  while(out.length<cap&&bound<=14){
-    if(dfs(tw,fl,sl,0,bound,-1,0))break;
-    bound++;
-  }
-  const d1=out.length?out[0].length:0;
-  if(out.length<cap+cap2&&d1>0){ // collect more, exactly at d1+1
-    target=cap+cap2;
-    dfs(tw,fl,sl,0,d1+1,-1,d1+1);
-  }
-  return {cands:out,d1};
-}
-
+let NODES=0, NODE_CAP=20000000, BUDGET_OUT=false;
 // Phase-2 IDA*: shortest G1 sequence from a G1 state, bounded by `limit` moves.
-function phase2(cp:number,ep:number,sp:number,limit:number){
+// `prev` is the last move of the phase-1 prefix, so phase 2 never repeats its face.
+function phase2(cp:number,ep:number,sp:number,limit:number,prev:number){
   const h0=Math.max(T.cpSlice[cp*24+sp],T.epSlice[ep*24+sp]);
   const path:number[]=[];
   let found:number[]|null=null;
@@ -258,26 +227,59 @@ function phase2(cp:number,ep:number,sp:number,limit:number){
     return false;
   }
   for(let bound=h0;bound<=limit;bound++){
-    if(dfs(cp,ep,sp,0,bound,-1))break;
+    if(dfs(cp,ep,sp,0,bound,prev))break;
   }
   return found;
 }
-function solveCube(st:any){
-  NODES=0;BUDGET_OUT=false;
-  const tw=twistIdx(st.co),fl=flipIdx(st.eo),sl=sliceIdx(st.ep);
-  const {cands,d1}=phase1(tw,fl,sl,32,32);
-  let best:number[]|null=null,bestLen=99;
-  for(const cand of cands){
-    const len1=cand.length;
-    if(len1>=bestLen)continue;
-    let g1=st;
-    for(const m of cand)g1=applyMove(g1,m);
-    const cp=permIdx(g1.cp,8),ep=ep8Idx(g1.ep),sp=slicePermIdx(g1.ep);
-    const p2=phase2(cp,ep,sp,bestLen-len1);
-    if(p2){const total=[...cand,...p2];if(total.length<bestLen){bestLen=total.length;best=total;}}
-    if(BUDGET_OUT)break;
+// Keep-searching phase 1 (the reference solver's strategy): enumerate EVERY phase-1
+// prefix at depth d1 = d1min, d1min+1, ... while d1 < bestLen, running phase 2 inline
+// for each G1 prefix that can still improve the best total. No candidate cap: the
+// old 32+32 cap left shorter totals undiscovered (a deeper prefix with a much shorter
+// phase 2 beats a shallow prefix with a long one). One shared node budget for both
+// phases, as the reference does.
+let BEST:number[]|null=null, BESTLEN=99, P1COUNT=0;
+function tryPhase2(st:any,prefix:number[]){
+  const d1=prefix.length;
+  if(d1>=BESTLEN||BUDGET_OUT)return;
+  let g1=st;
+  for(const m of prefix)g1=applyMove(g1,m);
+  const cp=permIdx(g1.cp,8),ep=ep8Idx(g1.ep),sp=slicePermIdx(g1.ep);
+  const h0=Math.max(T.cpSlice[cp*24+sp],T.epSlice[ep*24+sp]);
+  if(d1+h0>=BESTLEN)return; // cannot improve: skip the phase-2 search entirely
+  const p2=phase2(cp,ep,sp,BESTLEN-d1-1,prefix[d1-1]);
+  if(p2){const total=[...prefix,...p2];if(total.length<BESTLEN){BESTLEN=total.length;BEST=total;}}
+}
+function phase1Enum(st:any,tw:number,fl:number,sl:number,d1:number){
+  const path:number[]=[];
+  function dfs(tw:number,fl:number,sl:number,depth:number,prev:number):boolean{
+    if(NODES++>NODE_CAP){BUDGET_OUT=true;return true;}
+    const h=Math.max(T.sliceTwist[sl*2187+tw],T.sliceFlip[sl*2048+fl]);
+    if(depth+h>d1)return false;
+    if(depth===d1){
+      if(h===0){
+        P1COUNT++;
+        // A prefix ending in a G1 move is redundant: phase 2 from the shorter
+        // prefix can start with that move and reach the same total.
+        if(d1===0||!G1.includes(path[d1-1]))tryPhase2(st,path);
+      }
+      return false;
+    }
+    for(let m=0;m<18;m++){
+      if(!faceOk(prev,m))continue;
+      path.push(m);
+      if(dfs(T.twistM[tw*18+m],T.flipM[fl*18+m],T.sliceM[sl*18+m],depth+1,m)){path.pop();return true;}
+      path.pop();
+    }
+    return false;
   }
-  return {moves:best,len:bestLen,d1,cands:cands.length,nodes:NODES,budgetOut:BUDGET_OUT};
+  dfs(tw,fl,sl,0,-1);
+}
+function solveCube(st:any){
+  NODES=0;BUDGET_OUT=false;BEST=null;BESTLEN=99;P1COUNT=0;
+  const tw=twistIdx(st.co),fl=flipIdx(st.eo),sl=sliceIdx(st.ep);
+  const d1min=Math.max(T.sliceTwist[sl*2187+tw],T.sliceFlip[sl*2048+fl]);
+  for(let d1=d1min;d1<BESTLEN&&!BUDGET_OUT;d1++)phase1Enum(st,tw,fl,sl,d1);
+  return {moves:BEST,len:BESTLEN,d1:d1min,cands:P1COUNT,nodes:NODES,budgetOut:BUDGET_OUT};
 }
 
 // ---- Tables: build / save / load, and CLI ----
